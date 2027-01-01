@@ -15,6 +15,7 @@ const OPEN_ATTEMPTS: u32 = 10;
 const RESTORE_ATTEMPTS: u32 = 100;
 const OPEN_RETRY: Duration = Duration::from_millis(20);
 const TAKE_TIMEOUT: Duration = Duration::from_millis(2_000);
+const EARLY_READERS: Duration = Duration::from_millis(60);
 const MAX_WAIT: Duration = Duration::from_secs(10);
 const INTERRUPT_GRACE: Duration = Duration::from_millis(100);
 const PROBE_INTERVAL: Duration = Duration::from_millis(250);
@@ -44,6 +45,8 @@ pub enum PasteOutcome {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reader {
     Nobody,
+    /// Opened the clipboard without naming a window, as Chromium and Electron applications do.
+    Anonymous,
     /// A clipboard manager, remote desktop, or a window hosted by another process.
     Other,
     Target,
@@ -130,10 +133,10 @@ unsafe extern "system" fn owner_proc(hwnd: isize, msg: u32, wparam: usize, lpara
         // The reading application has the clipboard open; only the data may be set here.
         if OFFERED.with_borrow(|bytes| put(ffi::CF_UNICODETEXT, bytes)) {
             let reader = process_of(unsafe { ffi::GetOpenClipboardWindow() });
-            READ_BY.set(if reader != 0 && reader == TARGET_PID.get() {
-                Reader::Target
-            } else {
-                Reader::Other
+            READ_BY.set(match reader {
+                0 => Reader::Anonymous,
+                pid if pid == TARGET_PID.get() => Reader::Target,
+                _ => Reader::Other,
             });
         }
         return 0;
@@ -181,6 +184,17 @@ pub fn paste(
         previous
     };
 
+    // Clipboard managers react to the change itself. Whoever reads before the shortcut is sent is
+    // not pasting, and hides the later read by the target.
+    let offered_at = Instant::now();
+    while offered_at.elapsed() < EARLY_READERS {
+        window.pump();
+        thread::sleep(Duration::from_millis(5));
+    }
+    if READ_BY.get() != Reader::Nobody {
+        READ_BY.set(Reader::Other);
+    }
+
     let outcome = if window.owns_clipboard() && send_paste() {
         wait_for_reader(&window, target, interrupted)
     } else {
@@ -202,7 +216,7 @@ fn wait_for_reader(
     loop {
         window.pump();
         let now = Instant::now();
-        if READ_BY.get() == Reader::Target {
+        if matches!(READ_BY.get(), Reader::Target | Reader::Anonymous) {
             taken_at.get_or_insert(now);
         }
         if interrupted() {

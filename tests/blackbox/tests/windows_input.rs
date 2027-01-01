@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// `$env:DD_NO_PASTE`: ignore Ctrl+V, as terminals and locked-down fields do.
+/// `$env:DD_ANONYMOUS_PASTE`: read the clipboard without naming a window, as Chromium does.
 /// `$env:DD_STALL_MS`: freeze once for this long when Ctrl is pressed.
 /// `$env:DD_TAKEOVER_AT`: press F13 as another program once the box holds this many characters.
 const RECEIVER: &str = r#"
@@ -23,6 +24,20 @@ Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefiniti
 using System; using System.IO; using System.Runtime.InteropServices; using System.Windows.Forms;
 public class Box : TextBox {
   [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+  [DllImport("user32.dll")] static extern bool OpenClipboard(IntPtr owner);
+  [DllImport("user32.dll")] static extern bool CloseClipboard();
+  [DllImport("user32.dll")] static extern IntPtr GetClipboardData(uint format);
+  [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr mem);
+  [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr mem);
+  public bool AnonymousPaste;
+  protected override void OnKeyDown(KeyEventArgs e) {
+    base.OnKeyDown(e);
+    if (!AnonymousPaste || !e.Control || e.KeyCode != Keys.V || !OpenClipboard(IntPtr.Zero)) return;
+    IntPtr data = GetClipboardData(13);
+    string text = data == IntPtr.Zero ? "" : Marshal.PtrToStringUni(GlobalLock(data));
+    if (data != IntPtr.Zero) GlobalUnlock(data);
+    CloseClipboard(); AppendText(text);
+  }
   public string Dir; public int TakeoverAt, StallMs;
   void Log(string line) { File.AppendAllText(Path.Combine(Dir, "events.txt"), line + "\n"); }
   protected override void WndProc(ref Message m) {
@@ -50,6 +65,7 @@ $form = New-Object Windows.Forms.Form
 $form.TopMost = $true; $form.FormBorderStyle = 'None'; $form.WindowState = 'Maximized'
 $box = New-Object Box
 $box.Dir = $env:DD_DIR; $box.TakeoverAt = [int]$env:DD_TAKEOVER_AT
+$box.AnonymousPaste = [bool]$env:DD_ANONYMOUS_PASTE
 $box.StallMs = [int]$env:DD_STALL_MS
 $box.ShortcutsEnabled = -not $env:DD_NO_PASTE
 $box.MaxLength = 0; $box.Multiline = $true; $box.Dock = 'Fill'
@@ -309,5 +325,23 @@ fn windows_paste_read_only_by_another_program_is_not_reported_as_done() {
     let _ = watcher.wait();
     assert_eq!(status(&result), Some("applied_unverified"));
     assert_eq!(rx.read("text.txt"), "");
+    assert_eq!(powershell("Get-Clipboard -Raw"), "keep me");
+}
+
+#[test]
+fn windows_paste_is_confirmed_for_windows_that_read_like_chromium() {
+    let sb = TempSandbox::new("windows_anonymous_paste");
+    let rx = Receiver::start(&sb, &[("DD_NO_PASTE", "1"), ("DD_ANONYMOUS_PASTE", "1")]);
+    powershell("Set-Clipboard -Value 'keep me'");
+    let mut mcp = start_mcp(&sb);
+    act(&mut mcp, &format!(r#"{{"click":{{"target":{CENTER}}}}}"#));
+
+    let text = "0123456789".repeat(20);
+    let started = Instant::now();
+    let pasted = act(&mut mcp, &format!(r#"{{"text":"{text}"}}"#));
+    let elapsed = started.elapsed();
+    assert_eq!(status(&pasted), Some("executed"));
+    assert!(elapsed < Duration::from_millis(2000), "{elapsed:?}");
+    rx.wait("pasted text", 10, |r| r.read("text.txt") == text);
     assert_eq!(powershell("Get-Clipboard -Raw"), "keep me");
 }
