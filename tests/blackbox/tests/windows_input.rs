@@ -30,13 +30,13 @@ public class Box : TextBox {
   [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr mem);
   [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr mem);
   public bool AnonymousPaste;
-  protected override void OnKeyDown(KeyEventArgs e) {
-    base.OnKeyDown(e);
-    if (!AnonymousPaste || !e.Control || e.KeyCode != Keys.V || !OpenClipboard(IntPtr.Zero)) return;
+  protected override bool ProcessCmdKey(ref Message m, Keys keys) {
+    if (!AnonymousPaste || keys != (Keys.Control | Keys.V)) return base.ProcessCmdKey(ref m, keys);
+    if (!OpenClipboard(IntPtr.Zero)) return true;
     IntPtr data = GetClipboardData(13);
     string text = data == IntPtr.Zero ? "" : Marshal.PtrToStringUni(GlobalLock(data));
     if (data != IntPtr.Zero) GlobalUnlock(data);
-    CloseClipboard(); AppendText(text);
+    CloseClipboard(); AppendText(text); return true;
   }
   public string Dir; public int TakeoverAt, StallMs;
   void Log(string line) { File.AppendAllText(Path.Combine(Dir, "events.txt"), line + "\n"); }
@@ -331,7 +331,7 @@ fn windows_paste_read_only_by_another_program_is_not_reported_as_done() {
 #[test]
 fn windows_paste_is_confirmed_for_windows_that_read_like_chromium() {
     let sb = TempSandbox::new("windows_anonymous_paste");
-    let rx = Receiver::start(&sb, &[("DD_NO_PASTE", "1"), ("DD_ANONYMOUS_PASTE", "1")]);
+    let rx = Receiver::start(&sb, &[("DD_ANONYMOUS_PASTE", "1")]);
     powershell("Set-Clipboard -Value 'keep me'");
     let mut mcp = start_mcp(&sb);
     act(&mut mcp, &format!(r#"{{"click":{{"target":{CENTER}}}}}"#));
