@@ -15,6 +15,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// `$env:DD_NO_PASTE`: ignore Ctrl+V, as terminals and locked-down fields do.
 /// `$env:DD_TAKEOVER_AT`: press F13 as another program once the box holds this many characters.
 const RECEIVER: &str = r#"
 Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition @'
@@ -44,7 +45,8 @@ $form = New-Object Windows.Forms.Form
 $form.TopMost = $true; $form.FormBorderStyle = 'None'; $form.WindowState = 'Maximized'
 $box = New-Object Box
 $box.Dir = $env:DD_DIR; $box.TakeoverAt = [int]$env:DD_TAKEOVER_AT
-$box.Multiline = $true; $box.Dock = 'Fill'
+$box.ShortcutsEnabled = -not $env:DD_NO_PASTE
+$box.MaxLength = 0; $box.Multiline = $true; $box.Dock = 'Fill'
 $form.Controls.Add($box)
 $form.Add_Shown({ $form.Activate(); $box.Focus(); [IO.File]::WriteAllText("$env:DD_DIR\ready.txt", 'ready') })
 [Windows.Forms.Application]::Run($form)
@@ -60,7 +62,7 @@ struct Receiver {
 }
 
 impl Receiver {
-    fn start(sb: &TempSandbox, takeover_at: usize) -> Self {
+    fn start(sb: &TempSandbox, takeover_at: usize, no_paste: bool) -> Self {
         let desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
         let script = sb.write("receiver.ps1", RECEIVER);
         let dir = script.parent().expect("sandbox dir").to_path_buf();
@@ -69,6 +71,7 @@ impl Receiver {
             .arg(&script)
             .env("DD_DIR", &dir)
             .env("DD_TAKEOVER_AT", takeover_at.to_string())
+            .env("DD_NO_PASTE", if no_paste { "1" } else { "" })
             .stdin(Stdio::null())
             .spawn()
             .expect("start receiver window");
@@ -130,7 +133,7 @@ const CENTER: &str = r#"{"point":{"x":0.5,"y":0.5}}"#;
 #[test]
 fn windows_receives_exact_text_keys_and_double_clicks() {
     let sb = TempSandbox::new("windows_input");
-    let rx = Receiver::start(&sb, 0);
+    let rx = Receiver::start(&sb, 0, false);
     let mut mcp = start_mcp(&sb);
     let click = act(
         &mut mcp,
@@ -141,8 +144,8 @@ fn windows_receives_exact_text_keys_and_double_clicks() {
         r.read("events.txt").contains("doubleclick")
     });
 
-    // Every character arrives, including a surrogate pair, and the string is not sent in a burst.
-    let text = "https://example.com/mcp?a=1&b=2 Zażółć gęślą jaźń 🙂 end";
+    // Short text is typed. Every character arrives, including a surrogate pair, and the string is not sent in a burst.
+    let text = "Zażółć a=1&b 🙂.";
     let started = Instant::now();
     let typed = act(&mut mcp, &format!(r#"{{"text":"{text}"}}"#));
     let elapsed = started.elapsed();
@@ -169,22 +172,62 @@ fn windows_receives_exact_text_keys_and_double_clicks() {
 #[test]
 fn windows_typing_stops_on_takeover_and_reports_partial_text() {
     let sb = TempSandbox::new("windows_takeover");
-    let rx = Receiver::start(&sb, 10);
+    let rx = Receiver::start(&sb, 5, false);
     let mut mcp = start_mcp(&sb);
     act(&mut mcp, &format!(r#"{{"click":{{"target":{CENTER}}}}}"#));
 
-    let text = "abcdefghij".repeat(15);
+    let text = "abcdefghijklmnop";
     let typed = act(&mut mcp, &format!(r#"{{"text":"{text}"}}"#));
     assert_eq!(status(&typed), Some("applied_unverified"));
     let reason = typed.get("reason").and_then(JsonVal::as_str).unwrap_or("");
     assert!(
-        reason.starts_with("partial(") && reason.contains("/150)"),
+        reason.starts_with("partial(") && reason.contains("/16)"),
         "{reason}"
     );
     thread::sleep(Duration::from_millis(500));
     let got = rx.read("text.txt");
     assert!(
-        text.starts_with(&got) && got.len() >= 10 && got.len() < 100,
+        text.starts_with(&got) && got.len() >= 5 && got.len() < text.len(),
         "{got:?}"
     );
+}
+
+fn powershell(script: &str) -> String {
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .output()
+        .expect("run powershell");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn windows_long_text_is_pasted_fast_and_the_clipboard_is_restored() {
+    let sb = TempSandbox::new("windows_paste");
+    let rx = Receiver::start(&sb, 0, false);
+    powershell("Set-Clipboard -Value 'keep me'");
+    let mut mcp = start_mcp(&sb);
+    act(&mut mcp, &format!(r#"{{"click":{{"target":{CENTER}}}}}"#));
+
+    let text = "https://example.com/?a=1 Zażółć 🙂 ".repeat(120);
+    let started = Instant::now();
+    let pasted = act(&mut mcp, &format!(r#"{{"text":"{text}"}}"#));
+    let elapsed = started.elapsed();
+    assert_eq!(status(&pasted), Some("executed"));
+    rx.wait("pasted text", 10, |r| r.read("text.txt") == text);
+    println!("{} characters in {elapsed:?}", text.chars().count());
+    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    assert_eq!(powershell("Get-Clipboard -Raw"), "keep me");
+}
+
+#[test]
+fn windows_long_text_is_typed_when_the_window_refuses_paste() {
+    let sb = TempSandbox::new("windows_no_paste");
+    let rx = Receiver::start(&sb, 0, true);
+    let mut mcp = start_mcp(&sb);
+    act(&mut mcp, &format!(r#"{{"click":{{"target":{CENTER}}}}}"#));
+
+    let text = "typed because paste is off here";
+    let typed = act(&mut mcp, &format!(r#"{{"text":"{text}"}}"#));
+    assert_eq!(status(&typed), Some("executed"));
+    rx.wait("typed text", 10, |r| r.read("text.txt") == text);
 }

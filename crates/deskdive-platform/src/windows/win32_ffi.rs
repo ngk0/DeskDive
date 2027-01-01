@@ -71,6 +71,15 @@ pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
 pub const WH_KEYBOARD_LL: i32 = 13;
 pub const WH_MOUSE_LL: i32 = 14;
 
+pub const CF_DIB: u32 = 8;
+pub const CF_UNICODETEXT: u32 = 13;
+pub const CF_HDROP: u32 = 15;
+pub const GMEM_MOVEABLE: u32 = 0x0002;
+pub const GWLP_WNDPROC: i32 = -4;
+pub const HWND_MESSAGE: isize = -3;
+pub const PM_REMOVE: u32 = 1;
+pub const WM_RENDERFORMAT: u32 = 0x0305;
+
 pub const WM_QUIT: u32 = 0x0012;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_SYSKEYDOWN: u32 = 0x0104;
@@ -225,6 +234,32 @@ pub struct BITMAPINFO {
 #[link(name = "user32")]
 unsafe extern "system" {
     pub fn SendInput(cInputs: u32, pInputs: *const INPUT, cbSize: i32) -> u32;
+    pub fn OpenClipboard(hWndNewOwner: isize) -> i32;
+    pub fn CloseClipboard() -> i32;
+    pub fn EmptyClipboard() -> i32;
+    pub fn CountClipboardFormats() -> i32;
+    pub fn IsClipboardFormatAvailable(format: u32) -> i32;
+    pub fn GetClipboardData(uFormat: u32) -> isize;
+    pub fn SetClipboardData(uFormat: u32, hMem: isize) -> isize;
+    pub fn GetClipboardOwner() -> isize;
+    pub fn RegisterClipboardFormatW(lpszFormat: *const u16) -> u32;
+    pub fn CreateWindowExW(
+        dwExStyle: u32,
+        lpClassName: *const u16,
+        lpWindowName: *const u16,
+        dwStyle: u32,
+        X: i32,
+        Y: i32,
+        nWidth: i32,
+        nHeight: i32,
+        hWndParent: isize,
+        hMenu: isize,
+        hInstance: isize,
+        lpParam: *const c_void,
+    ) -> isize;
+    pub fn DestroyWindow(hWnd: isize) -> i32;
+    pub fn DefWindowProcW(hWnd: isize, Msg: u32, wParam: usize, lParam: isize) -> isize;
+    pub fn DispatchMessageW(lpMsg: *const MSG) -> isize;
     pub fn GetAsyncKeyState(vKey: i32) -> i16;
     pub fn GetKeyboardLayout(idThread: u32) -> isize;
     pub fn MapVirtualKeyExW(uCode: u32, uMapType: u32, dwhkl: isize) -> u32;
@@ -260,7 +295,7 @@ unsafe extern "system" {
     pub fn SetProcessDpiAwarenessContext(value: isize) -> i32;
     pub fn SetProcessDPIAware() -> i32;
     fn GetWindowLongPtrW(hWnd: isize, nIndex: i32) -> isize;
-    fn SetWindowLongPtrW(hWnd: isize, nIndex: i32, dwNewLong: isize) -> isize;
+    pub fn SetWindowLongPtrW(hWnd: isize, nIndex: i32, dwNewLong: isize) -> isize;
     fn SetWindowPos(
         hWnd: isize,
         hWndInsertAfter: isize,
@@ -336,6 +371,11 @@ unsafe extern "system" {
     pub fn QueryPerformanceFrequency(lpFrequency: *mut i64) -> i32;
     pub fn GetCurrentThreadId() -> u32;
     pub fn GetTickCount() -> u32;
+    pub fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> isize;
+    pub fn GlobalFree(hMem: isize) -> isize;
+    pub fn GlobalLock(hMem: isize) -> *mut c_void;
+    pub fn GlobalUnlock(hMem: isize) -> i32;
+    pub fn GlobalSize(hMem: isize) -> usize;
     pub fn GetModuleHandleW(lpModuleName: *const u16) -> isize;
     pub fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> isize;
     pub fn QueryFullProcessImageNameW(

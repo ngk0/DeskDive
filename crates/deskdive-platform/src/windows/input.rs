@@ -1,6 +1,7 @@
 //! Windows input injection (`SendInput`) + physical takeover monitor + isolated
 //! `emergency_release` (`B1 <= 100 ms & held_after = 0`).
 
+use crate::windows::clipboard::{self, PasteOutcome};
 use crate::windows::win32_ffi::{self, INPUT, INPUT_0, KEYBDINPUT, MOUSEINPUT, POINT};
 use deskdive_core::{
     Action, HoldInputs, InputCommand, InputOutcome, MouseButton, ReleaseOutcome, SessionClock,
@@ -34,6 +35,9 @@ static HOOK_STATE: Mutex<Option<HookState>> = Mutex::new(None);
 /// Gap between typed characters. Slow receivers (Windows 11 Notepad, Electron) mistranslate or
 /// drop queued `VK_PACKET` events when a whole string arrives in one burst.
 const TEXT_CHAR_GAP: Duration = Duration::from_millis(15);
+
+/// Longer text is pasted. Shorter text is typed, which is quick and leaves the clipboard alone.
+const TYPED_TEXT_MAX_CHARS: usize = 16;
 
 /// Event times inside one multi-click. Another program's mouse hook can hold every press for
 /// hundreds of milliseconds; without explicit times a double-click then arrives as two clicks.
@@ -220,7 +224,7 @@ impl Win32Input {
                     partial_count: None,
                 }
             }
-            Action::Text { value } => self.type_text(value, interrupt_gen),
+            Action::Text { value } => self.enter_text(value, interrupt_gen),
             Action::Key { chord } => {
                 let mut vks: Vec<u16> = Vec::with_capacity(chord.len());
                 for k in chord {
@@ -239,33 +243,7 @@ impl Win32Input {
                         }
                     }
                 }
-                if let Ok(mut held) = self.held_vks.lock() {
-                    for &vk in &vks {
-                        held.insert(vk);
-                    }
-                }
-                let pressed = vks.iter().take_while(|&&vk| send_vk(vk, false)).count();
-                let mut released = true;
-                for &vk in vks[..pressed].iter().rev() {
-                    released &= send_vk(vk, true);
-                }
-                // A key whose release was refused stays tracked, so the next release retries it.
-                if released && let Ok(mut held) = self.held_vks.lock() {
-                    for &vk in &vks {
-                        held.remove(&vk);
-                    }
-                }
-                if pressed < vks.len() || !released {
-                    let reason = "Win32 SendInput did not accept the whole key press".to_string();
-                    return if pressed == 0 {
-                        InputOutcome::Rejected { reason }
-                    } else {
-                        InputOutcome::Uncertain { reason }
-                    };
-                }
-                InputOutcome::Applied {
-                    partial_count: None,
-                }
+                self.press_vks(&vks)
             }
             Action::Hold { inputs, .. } => match inputs {
                 HoldInputs::Keys { keys, modifier } => {
@@ -324,6 +302,71 @@ impl Win32Input {
             Action::Inspect { .. } | Action::Annotate { .. } => InputOutcome::Applied {
                 partial_count: None,
             },
+        }
+    }
+
+    /// Presses the keys in order and releases them in reverse.
+    fn press_vks(&self, vks: &[u16]) -> InputOutcome {
+        if let Ok(mut held) = self.held_vks.lock() {
+            for &vk in vks {
+                held.insert(vk);
+            }
+        }
+        let pressed = vks.iter().take_while(|&&vk| send_vk(vk, false)).count();
+        let mut released = true;
+        for &vk in vks[..pressed].iter().rev() {
+            released &= send_vk(vk, true);
+        }
+        // A key whose release was refused stays tracked, so the next release retries it.
+        if released && let Ok(mut held) = self.held_vks.lock() {
+            for &vk in vks {
+                held.remove(&vk);
+            }
+        }
+        if pressed < vks.len() || !released {
+            let reason = "Win32 SendInput did not accept the whole key press".to_string();
+            return if pressed == 0 {
+                InputOutcome::Rejected { reason }
+            } else {
+                InputOutcome::Uncertain { reason }
+            };
+        }
+        InputOutcome::Applied {
+            partial_count: None,
+        }
+    }
+
+    /// Pastes longer text in one step and types it when pasting is not possible.
+    fn enter_text(&self, value: &str, interrupt_gen: u64) -> InputOutcome {
+        let modifier_down = any_vk_down(&[
+            win32_ffi::VK_SHIFT,
+            win32_ffi::VK_CONTROL,
+            win32_ffi::VK_MENU,
+            win32_ffi::VK_LWIN,
+            win32_ffi::VK_RWIN,
+        ]);
+        if value.chars().count() <= TYPED_TEXT_MAX_CHARS || modifier_down {
+            return self.type_text(value, interrupt_gen);
+        }
+        let mut outcome = InputOutcome::Applied {
+            partial_count: None,
+        };
+        let pasted = clipboard::paste(value, || {
+            if self.interrupt_gen.load(Ordering::Acquire) != interrupt_gen {
+                outcome = InputOutcome::Rejected {
+                    reason: "paste interrupted by takeover or stop".to_string(),
+                };
+                return false;
+            }
+            outcome = self.press_vks(&[win32_ffi::VK_CONTROL, u16::from(b'V')]);
+            matches!(outcome, InputOutcome::Applied { .. })
+        });
+        match pasted {
+            PasteOutcome::Pasted => outcome,
+            PasteOutcome::NotSent if !matches!(outcome, InputOutcome::Applied { .. }) => outcome,
+            PasteOutcome::NotSent | PasteOutcome::NotTaken | PasteOutcome::Unavailable => {
+                self.type_text(value, interrupt_gen)
+            }
         }
     }
 
