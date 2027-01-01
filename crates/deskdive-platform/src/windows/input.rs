@@ -17,11 +17,23 @@ use std::time::{Duration, Instant};
 struct HookState {
     clock: SessionClock,
     armed: Arc<AtomicBool>,
+    interrupt_gen: Arc<AtomicU64>,
     tx: TakeoverSender,
     filter: TakeoverDeadbandFilter,
 }
 
+impl HookState {
+    fn emit(&self, mono_us: u64, source: TakeoverSource) {
+        self.interrupt_gen.fetch_add(1, Ordering::AcqRel);
+        let _ = self.tx.send(TakeoverEvent { mono_us, source });
+    }
+}
+
 static HOOK_STATE: Mutex<Option<HookState>> = Mutex::new(None);
+
+/// Gap between typed characters. Slow receivers (Windows 11 Notepad, Electron) mistranslate or
+/// drop queued `VK_PACKET` events when a whole string arrives in one burst.
+const TEXT_CHAR_GAP: Duration = Duration::from_millis(15);
 
 pub struct Win32Input {
     held_buttons: Mutex<HashSet<MouseButton>>,
@@ -29,6 +41,8 @@ pub struct Win32Input {
     synthetic_until_us: Arc<AtomicU64>,
     armed: Arc<AtomicBool>,
     disarm_gen: Arc<AtomicU64>,
+    /// Bumped by every takeover event and emergency release, so paced typing stops at once.
+    interrupt_gen: Arc<AtomicU64>,
     takeover_tx: TakeoverSender,
     stop: Arc<AtomicBool>,
     hook_thread_id: Arc<AtomicU32>,
@@ -43,6 +57,7 @@ impl Win32Input {
         let synthetic_until_us = Arc::new(AtomicU64::new(0));
         let armed = Arc::new(AtomicBool::new(true));
         let disarm_gen = Arc::new(AtomicU64::new(0));
+        let interrupt_gen = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let hook_thread_id = Arc::new(AtomicU32::new(0));
         let tx = takeover_tx.clone();
@@ -50,6 +65,7 @@ impl Win32Input {
         let mon_synth = Arc::clone(&synthetic_until_us);
         let mon_armed = Arc::clone(&armed);
         let mon_disarm = Arc::clone(&disarm_gen);
+        let mon_interrupt = Arc::clone(&interrupt_gen);
         let mon_tid = Arc::clone(&hook_thread_id);
         let mon_clock = clock.clone();
 
@@ -57,7 +73,14 @@ impl Win32Input {
             .name("deskdive-win32-takeover".to_string())
             .spawn(move || {
                 run_takeover_monitor(
-                    mon_clock, mon_synth, mon_armed, mon_disarm, tx, mon_stop, mon_tid,
+                    mon_clock,
+                    mon_synth,
+                    mon_armed,
+                    mon_disarm,
+                    mon_interrupt,
+                    tx,
+                    mon_stop,
+                    mon_tid,
                 );
             })
             .ok();
@@ -68,6 +91,7 @@ impl Win32Input {
             synthetic_until_us,
             armed,
             disarm_gen,
+            interrupt_gen,
             takeover_tx,
             stop,
             hook_thread_id,
@@ -89,6 +113,7 @@ impl Win32Input {
     }
 
     pub fn inject(&self, cmd: InputCommand) -> InputOutcome {
+        let interrupt_gen = self.interrupt_gen.load(Ordering::Acquire);
         let vt = cmd
             .transform
             .unwrap_or_else(current_virtual_screen_transform);
@@ -169,15 +194,7 @@ impl Win32Input {
                     partial_count: None,
                 }
             }
-            Action::Text { value } => {
-                for ch in value.encode_utf16() {
-                    send_unicode_utf16(ch, false);
-                    send_unicode_utf16(ch, true);
-                }
-                InputOutcome::Applied {
-                    partial_count: None,
-                }
-            }
+            Action::Text { value } => self.type_text(value, interrupt_gen),
             Action::Key { chord } => {
                 let mut vks = Vec::with_capacity(chord.len());
                 for k in chord {
@@ -270,6 +287,37 @@ impl Win32Input {
         }
     }
 
+    /// Types one character at a time and reports how many were sent when it has to stop early.
+    fn type_text(&self, value: &str, interrupt_gen: u64) -> InputOutcome {
+        let stopped = |submitted: usize, reason: &str| {
+            if submitted == 0 {
+                InputOutcome::Rejected {
+                    reason: reason.to_string(),
+                }
+            } else {
+                InputOutcome::Partial {
+                    submitted: submitted as u32,
+                    expected: value.chars().count() as u32,
+                    reason: reason.to_string(),
+                }
+            }
+        };
+        for (idx, ch) in value.chars().enumerate() {
+            if idx > 0 {
+                thread::sleep(TEXT_CHAR_GAP);
+            }
+            if self.interrupt_gen.load(Ordering::Acquire) != interrupt_gen {
+                return stopped(idx, "typing interrupted by takeover or stop");
+            }
+            if !send_unicode_char(ch) {
+                return stopped(idx, "Win32 SendInput did not accept the next character");
+            }
+        }
+        InputOutcome::Applied {
+            partial_count: None,
+        }
+    }
+
     fn release_inputs(&self, sweep_os_state: bool) -> ReleaseOutcome {
         let started = Instant::now();
         self.synthetic_until_us.store(
@@ -326,6 +374,7 @@ impl Win32Input {
     }
 
     pub fn emergency_release(&self) -> ReleaseOutcome {
+        self.interrupt_gen.fetch_add(1, Ordering::AcqRel);
         self.release_inputs(true)
     }
 
@@ -372,10 +421,7 @@ unsafe extern "system" fn ll_mouse_proc(n_code: i32, w_param: usize, l_param: is
                 _ => false,
             };
             if emit {
-                let _ = state.tx.send(TakeoverEvent {
-                    mono_us: state.clock.now_us(),
-                    source: TakeoverSource::Mouse,
-                });
+                state.emit(state.clock.now_us(), TakeoverSource::Mouse);
             }
         }
     }
@@ -403,10 +449,7 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: usize, l_param:
                 None
             };
             if let Some(source) = source {
-                let _ = state.tx.send(TakeoverEvent {
-                    mono_us: now,
-                    source,
-                });
+                state.emit(now, source);
             }
         }
     }
@@ -433,11 +476,13 @@ fn any_vk_down(vks: &[u16]) -> bool {
         .any(|&vk| unsafe { win32_ffi::GetAsyncKeyState(i32::from(vk)) } < 0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_takeover_monitor(
     clock: SessionClock,
     synthetic_until_us: Arc<AtomicU64>,
     armed: Arc<AtomicBool>,
     disarm_gen: Arc<AtomicU64>,
+    interrupt_gen: Arc<AtomicU64>,
     tx: TakeoverSender,
     stop: Arc<AtomicBool>,
     hook_thread_id: Arc<AtomicU32>,
@@ -458,6 +503,7 @@ fn run_takeover_monitor(
         *guard = Some(HookState {
             clock: clock.clone(),
             armed: Arc::clone(&armed),
+            interrupt_gen: Arc::clone(&interrupt_gen),
             tx: tx.clone(),
             filter: TakeoverDeadbandFilter::new(12),
         });
@@ -476,7 +522,15 @@ fn run_takeover_monitor(
 
     if mouse_hook == 0 || kbd_hook == 0 {
         cleanup_hooks(mouse_hook, 0, &hook_thread_id);
-        run_takeover_polling_fallback(clock, synthetic_until_us, armed, disarm_gen, tx, stop);
+        run_takeover_polling_fallback(
+            clock,
+            synthetic_until_us,
+            armed,
+            disarm_gen,
+            interrupt_gen,
+            tx,
+            stop,
+        );
         return;
     }
 
@@ -495,6 +549,7 @@ fn run_takeover_polling_fallback(
     synthetic_until_us: Arc<AtomicU64>,
     armed: Arc<AtomicBool>,
     disarm_gen: Arc<AtomicU64>,
+    interrupt_gen: Arc<AtomicU64>,
     tx: TakeoverSender,
     stop: Arc<AtomicBool>,
 ) {
@@ -528,6 +583,7 @@ fn run_takeover_polling_fallback(
         let double_esc = !synth_active && esc_edge && filter.on_escape_press(now_us);
 
         if double_esc {
+            interrupt_gen.fetch_add(1, Ordering::AcqRel);
             let _ = tx.send(TakeoverEvent {
                 mono_us: now_us,
                 source: TakeoverSource::Hotkey,
@@ -566,6 +622,7 @@ fn run_takeover_polling_fallback(
         };
 
         if let Some(source) = source {
+            interrupt_gen.fetch_add(1, Ordering::AcqRel);
             let _ = tx.send(TakeoverEvent {
                 mono_us: now_us,
                 source,
@@ -692,14 +749,28 @@ fn send_vk(vk: u16, key_up: bool) {
     let _ = send_input(keybd_input(vk, 0, flags));
 }
 
-fn send_unicode_utf16(code_unit: u16, key_up: bool) {
-    let flags = win32_ffi::KEYEVENTF_UNICODE
-        | if key_up {
-            win32_ffi::KEYEVENTF_KEYUP
-        } else {
-            0
-        };
-    let _ = send_input(keybd_input(0, code_unit, flags));
+/// Sends one character as a single batch, keeping both halves of a surrogate pair together.
+fn send_unicode_char(ch: char) -> bool {
+    let down = win32_ffi::KEYEVENTF_UNICODE;
+    let up = down | win32_ffi::KEYEVENTF_KEYUP;
+    let mut units = [0u16; 2];
+    let inputs: Vec<INPUT> = ch
+        .encode_utf16(&mut units)
+        .iter()
+        .flat_map(|&unit| [keybd_input(0, unit, down), keybd_input(0, unit, up)])
+        .collect();
+    let sent = unsafe {
+        win32_ffi::SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    } as usize;
+    if sent % 2 == 1 {
+        // Never leave the last accepted key-down without its key-up.
+        let _ = send_input(inputs[sent]);
+    }
+    sent == inputs.len()
 }
 
 fn mouse_flags(button: MouseButton) -> (u32, u32) {
