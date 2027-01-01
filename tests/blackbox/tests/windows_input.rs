@@ -34,7 +34,8 @@ public class Box : TextBox {
   }
   protected override void OnTextChanged(EventArgs e) {
     base.OnTextChanged(e);
-    File.WriteAllText(Path.Combine(Dir, "text.txt"), Text);
+    // An emoji arrives in two halves; the default encoding throws on the first one.
+    File.WriteAllText(Path.Combine(Dir, "text.txt"), Text, new System.Text.UTF8Encoding(false, false));
     if (TakeoverAt > 0 && Text.Length >= TakeoverAt) {
       TakeoverAt = 0; keybd_event(0x7C, 0, 0, UIntPtr.Zero); keybd_event(0x7C, 0, 2, UIntPtr.Zero);
     }
