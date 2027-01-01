@@ -59,7 +59,9 @@ pub const VK_DELETE: u16 = 0x2E;
 pub const VK_LWIN: u16 = 0x5B;
 pub const VK_RWIN: u16 = 0x5C;
 
-pub const DESKDIVE_WIN_EXTRA_INFO: usize = 0x4445_534B_4449_5645;
+/// Marks DeskDive's own input. Kept within 32 bits, as in v0.5: with a 64-bit marker the mouse hook
+/// did not recognise DeskDive's clicks and paused the session as a takeover.
+pub const DESKDIVE_WIN_EXTRA_INFO: usize = 0x4449_5645;
 
 pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
