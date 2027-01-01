@@ -35,6 +35,11 @@ static HOOK_STATE: Mutex<Option<HookState>> = Mutex::new(None);
 /// drop queued `VK_PACKET` events when a whole string arrives in one burst.
 const TEXT_CHAR_GAP: Duration = Duration::from_millis(15);
 
+/// Event times inside one multi-click. Another program's mouse hook can hold every press for
+/// hundreds of milliseconds; without explicit times a double-click then arrives as two clicks.
+const MULTI_CLICK_STEP_MS: u32 = 60;
+const MULTI_CLICK_RELEASE_MS: u32 = 10;
+
 pub struct Win32Input {
     held_buttons: Mutex<HashSet<MouseButton>>,
     held_vks: Mutex<HashSet<u16>>,
@@ -149,9 +154,23 @@ impl Win32Input {
                     return InputOutcome::Rejected { reason };
                 }
                 let (down, up) = mouse_flags(*button);
-                for _ in 0..(*count).max(1) {
-                    send_mouse_flags(down);
-                    send_mouse_flags(up);
+                let count = (*count).max(1);
+                let base = unsafe { win32_ffi::GetTickCount() };
+                for idx in 0..u32::from(count) {
+                    // `time: 0` lets Windows stamp each event on arrival, which is all one click needs.
+                    let [pressed_at, released_at] = if count > 1 {
+                        let at = base.wrapping_add(idx * MULTI_CLICK_STEP_MS);
+                        [at, at.wrapping_add(MULTI_CLICK_RELEASE_MS)]
+                    } else {
+                        [0, 0]
+                    };
+                    let pressed = send_mouse_flags_at(down, pressed_at);
+                    let released = send_mouse_flags_at(up, released_at);
+                    if !pressed || !released {
+                        return InputOutcome::Uncertain {
+                            reason: "Win32 SendInput did not accept the click".to_string(),
+                        };
+                    }
                 }
                 InputOutcome::Applied {
                     partial_count: None,
@@ -729,6 +748,13 @@ fn send_mouse_abs_move(x: i32, y: i32) -> InputOutcome {
         },
         Err(reason) => InputOutcome::Rejected { reason },
     }
+}
+
+/// Presses and releases a mouse button with an explicit event time (`0` = stamped on arrival).
+fn send_mouse_flags_at(flags: u32, time: u32) -> bool {
+    let mut input = mouse_input(0, 0, 0, flags);
+    input.u.mi.time = time;
+    send_input(input)
 }
 
 fn send_mouse_flags(flags: u32) {

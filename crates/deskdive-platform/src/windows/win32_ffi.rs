@@ -334,6 +334,7 @@ unsafe extern "system" {
     pub fn QueryPerformanceCounter(lpPerformanceCount: *mut i64) -> i32;
     pub fn QueryPerformanceFrequency(lpFrequency: *mut i64) -> i32;
     pub fn GetCurrentThreadId() -> u32;
+    pub fn GetTickCount() -> u32;
     pub fn GetModuleHandleW(lpModuleName: *const u16) -> isize;
     pub fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> isize;
     pub fn QueryFullProcessImageNameW(
