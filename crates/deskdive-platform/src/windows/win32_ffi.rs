@@ -29,8 +29,10 @@ pub const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
 pub const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
 pub const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
 
+pub const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
 pub const KEYEVENTF_KEYUP: u32 = 0x0002;
 pub const KEYEVENTF_UNICODE: u32 = 0x0004;
+pub const MAPVK_VK_TO_VSC_EX: u32 = 4;
 
 pub const SRCCOPY: u32 = 0x00CC_0020;
 pub const BI_RGB: u32 = 0;
@@ -45,6 +47,7 @@ pub const VK_RETURN: u16 = 0x0D;
 pub const VK_SHIFT: u16 = 0x10;
 pub const VK_CONTROL: u16 = 0x11;
 pub const VK_MENU: u16 = 0x12;
+pub const VK_CAPITAL: u16 = 0x14;
 pub const VK_ESCAPE: u16 = 0x1B;
 pub const VK_SPACE: u16 = 0x20;
 pub const VK_PRIOR: u16 = 0x21;
@@ -55,9 +58,11 @@ pub const VK_LEFT: u16 = 0x25;
 pub const VK_UP: u16 = 0x26;
 pub const VK_RIGHT: u16 = 0x27;
 pub const VK_DOWN: u16 = 0x28;
+pub const VK_INSERT: u16 = 0x2D;
 pub const VK_DELETE: u16 = 0x2E;
 pub const VK_LWIN: u16 = 0x5B;
 pub const VK_RWIN: u16 = 0x5C;
+pub const VK_F1: u16 = 0x70;
 
 pub const DESKDIVE_WIN_EXTRA_INFO: usize = 0x4445_534B_4449_5645;
 
@@ -221,6 +226,9 @@ pub struct BITMAPINFO {
 unsafe extern "system" {
     pub fn SendInput(cInputs: u32, pInputs: *const INPUT, cbSize: i32) -> u32;
     pub fn GetAsyncKeyState(vKey: i32) -> i16;
+    pub fn GetKeyboardLayout(idThread: u32) -> isize;
+    pub fn MapVirtualKeyW(uCode: u32, uMapType: u32) -> u32;
+    pub fn VkKeyScanExW(ch: u16, dwhkl: isize) -> i16;
     pub fn GetCursorPos(lpPoint: *mut POINT) -> i32;
     pub fn GetForegroundWindow() -> isize;
     pub fn GetWindowTextW(hWnd: isize, lpString: *mut u16, nMaxCount: i32) -> i32;

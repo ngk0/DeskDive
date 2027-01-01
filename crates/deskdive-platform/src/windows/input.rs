@@ -196,10 +196,16 @@ impl Win32Input {
             }
             Action::Text { value } => self.type_text(value, interrupt_gen),
             Action::Key { chord } => {
-                let mut vks = Vec::with_capacity(chord.len());
+                let mut vks: Vec<u16> = Vec::with_capacity(chord.len());
                 for k in chord {
-                    match key_name_to_vk(k) {
-                        Some(vk) => vks.push(vk),
+                    match key_name_to_vks(k) {
+                        Some(keys) => {
+                            for vk in keys {
+                                if !vks.contains(&vk) {
+                                    vks.push(vk);
+                                }
+                            }
+                        }
                         None => {
                             return InputOutcome::Rejected {
                                 reason: format!("unknown Windows hotkey token '{k}'"),
@@ -212,16 +218,19 @@ impl Win32Input {
                         held.insert(vk);
                     }
                 }
-                for &vk in &vks {
-                    send_vk(vk, false);
-                }
-                for &vk in vks.iter().rev() {
+                let pressed = vks.iter().take_while(|&&vk| send_vk(vk, false)).count();
+                for &vk in vks[..pressed].iter().rev() {
                     send_vk(vk, true);
                 }
                 if let Ok(mut held) = self.held_vks.lock() {
                     for &vk in &vks {
                         held.remove(&vk);
                     }
+                }
+                if pressed < vks.len() {
+                    return InputOutcome::Rejected {
+                        reason: "Win32 SendInput did not accept the key press".to_string(),
+                    };
                 }
                 InputOutcome::Applied {
                     partial_count: None,
@@ -354,7 +363,9 @@ impl Win32Input {
                         win32_ffi::VK_LBUTTON => send_mouse_flags(win32_ffi::MOUSEEVENTF_LEFTUP),
                         win32_ffi::VK_RBUTTON => send_mouse_flags(win32_ffi::MOUSEEVENTF_RIGHTUP),
                         win32_ffi::VK_MBUTTON => send_mouse_flags(win32_ffi::MOUSEEVENTF_MIDDLEUP),
-                        _ => send_vk(vk, true),
+                        _ => {
+                            send_vk(vk, true);
+                        }
                     }
                 }
             }
@@ -740,13 +751,35 @@ fn send_mouse_wheel(flags: u32, amount: i32) {
     let _ = send_input(mouse_input(0, 0, amount as u32, flags));
 }
 
-fn send_vk(vk: u16, key_up: bool) {
-    let flags = if key_up {
+/// Sends a key with its scan code. Arrow and navigation keys share scan codes with the numeric
+/// keypad, so without `KEYEVENTF_EXTENDEDKEY` browsers report `Numpad2` instead of `ArrowDown`.
+fn send_vk(vk: u16, key_up: bool) -> bool {
+    let code = unsafe { win32_ffi::MapVirtualKeyW(u32::from(vk), win32_ffi::MAPVK_VK_TO_VSC_EX) };
+    let mut flags = if key_up {
         win32_ffi::KEYEVENTF_KEYUP
     } else {
         0
     };
-    let _ = send_input(keybd_input(vk, 0, flags));
+    if code >> 8 == 0xE0 || is_navigation_key(vk) {
+        flags |= win32_ffi::KEYEVENTF_EXTENDEDKEY;
+    }
+    send_input(keybd_input(vk, (code & 0xFF) as u16, flags))
+}
+
+fn is_navigation_key(vk: u16) -> bool {
+    matches!(
+        vk,
+        win32_ffi::VK_LEFT
+            | win32_ffi::VK_UP
+            | win32_ffi::VK_RIGHT
+            | win32_ffi::VK_DOWN
+            | win32_ffi::VK_HOME
+            | win32_ffi::VK_END
+            | win32_ffi::VK_PRIOR
+            | win32_ffi::VK_NEXT
+            | win32_ffi::VK_INSERT
+            | win32_ffi::VK_DELETE
+    )
 }
 
 /// Sends one character as a single batch, keeping both halves of a surrogate pair together.
@@ -790,6 +823,42 @@ fn mouse_flags(button: MouseButton) -> (u32, u32) {
     }
 }
 
+/// Resolves a key name, or a symbol such as `,` with the modifiers the focused window's keyboard
+/// layout needs for it.
+fn key_name_to_vks(key: &str) -> Option<Vec<u16>> {
+    if let Some(vk) = key_name_to_vk(key) {
+        return Some(vec![vk]);
+    }
+    let mut units = key.trim().encode_utf16();
+    let unit = units.next()?;
+    if units.next().is_some() || unit < 0x20 {
+        return None;
+    }
+    let scan = unsafe {
+        let thread = win32_ffi::GetWindowThreadProcessId(
+            win32_ffi::GetForegroundWindow(),
+            std::ptr::null_mut(),
+        );
+        win32_ffi::VkKeyScanExW(unit, win32_ffi::GetKeyboardLayout(thread))
+    };
+    let [vk, shift_state] = scan.to_le_bytes();
+    // -1 means the layout has no such key. States above 7 need keys we do not send.
+    if scan == -1 || shift_state > 7 {
+        return None;
+    }
+    let mut vks: Vec<u16> = [
+        (1, win32_ffi::VK_SHIFT),
+        (2, win32_ffi::VK_CONTROL),
+        (4, win32_ffi::VK_MENU),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| shift_state & bit != 0)
+    .map(|(_, modifier)| modifier)
+    .collect();
+    vks.push(u16::from(vk));
+    Some(vks)
+}
+
 fn key_name_to_vk(key: &str) -> Option<u16> {
     let lower = key.trim().to_ascii_lowercase();
     match lower.as_str() {
@@ -798,19 +867,21 @@ fn key_name_to_vk(key: &str) -> Option<u16> {
         "tab" => Some(win32_ffi::VK_TAB),
         "backspace" => Some(win32_ffi::VK_BACK),
         "space" => Some(win32_ffi::VK_SPACE),
+        "capslock" => Some(win32_ffi::VK_CAPITAL),
+        "insert" => Some(win32_ffi::VK_INSERT),
         "delete" | "del" => Some(win32_ffi::VK_DELETE),
         "home" => Some(win32_ffi::VK_HOME),
         "end" => Some(win32_ffi::VK_END),
-        "pageup" | "prior" => Some(win32_ffi::VK_PRIOR),
-        "pagedown" | "next" => Some(win32_ffi::VK_NEXT),
-        "left" => Some(win32_ffi::VK_LEFT),
-        "right" => Some(win32_ffi::VK_RIGHT),
-        "up" => Some(win32_ffi::VK_UP),
-        "down" => Some(win32_ffi::VK_DOWN),
+        "pageup" | "page_up" | "prior" => Some(win32_ffi::VK_PRIOR),
+        "pagedown" | "page_down" | "next" => Some(win32_ffi::VK_NEXT),
+        "left" | "arrowleft" => Some(win32_ffi::VK_LEFT),
+        "right" | "arrowright" => Some(win32_ffi::VK_RIGHT),
+        "up" | "arrowup" => Some(win32_ffi::VK_UP),
+        "down" | "arrowdown" => Some(win32_ffi::VK_DOWN),
         "ctrl" | "control" => Some(win32_ffi::VK_CONTROL),
         "shift" => Some(win32_ffi::VK_SHIFT),
         "alt" | "menu" => Some(win32_ffi::VK_MENU),
-        "win" | "super" | "meta" | "cmd" => Some(win32_ffi::VK_LWIN),
+        "win" | "windows" | "super" | "meta" | "cmd" => Some(win32_ffi::VK_LWIN),
         _ if lower.len() == 1 => {
             let b = lower.as_bytes()[0];
             if b.is_ascii_lowercase() {
@@ -821,6 +892,11 @@ fn key_name_to_vk(key: &str) -> Option<u16> {
                 None
             }
         }
-        _ => None,
+        name => {
+            let number: u16 = name.strip_prefix('f')?.parse().ok()?;
+            (1..=24)
+                .contains(&number)
+                .then(|| win32_ffi::VK_F1 + number - 1)
+        }
     }
 }
