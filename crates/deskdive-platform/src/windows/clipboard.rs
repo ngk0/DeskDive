@@ -21,6 +21,11 @@ const PROBE_INTERVAL: Duration = Duration::from_millis(250);
 const PROBE_TIMEOUT_MS: u32 = 100;
 /// Keeps the text available after the first read, for applications that read it twice.
 const SETTLE: Duration = Duration::from_millis(250);
+const HISTORY_MARKERS: [&str; 3] = [
+    "ExcludeClipboardContentFromMonitorProcessing",
+    "CanIncludeInClipboardHistory",
+    "CanUploadToCloudClipboard",
+];
 const MAX_SAVED_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,7 +301,7 @@ fn responds(hwnd: isize) -> bool {
 /// application, such as Excel cells, are not kept. Returns `None` when the clipboard holds only
 /// those, too much, or contents that cannot be read, because that could not be put back.
 fn save() -> Option<Vec<(u32, Vec<u8>)>> {
-    if unsafe { ffi::CountClipboardFormats() } == 0 {
+    if holds_no_contents() {
         return Some(Vec::new());
     }
     // Reading from a program that hangs would block this thread with the clipboard open.
@@ -368,13 +373,30 @@ fn put(format: u32, bytes: &[u8]) -> bool {
     }
 }
 
+/// True when only bookkeeping is present. After an application clears the clipboard through OLE,
+/// Windows still lists two formats of its own.
+fn holds_no_contents() -> bool {
+    let mut bookkeeping = vec![
+        ffi::CF_LOCALE,
+        registered("DataObject"),
+        registered("Ole Private Data"),
+    ];
+    bookkeeping.extend(HISTORY_MARKERS.map(registered));
+    let mut format = 0;
+    loop {
+        format = unsafe { ffi::EnumClipboardFormats(format) };
+        if format == 0 {
+            return true;
+        }
+        if !bookkeeping.contains(&format) {
+            return false;
+        }
+    }
+}
+
 /// Asks clipboard history, cloud sync and clipboard managers to skip the current contents.
 fn keep_out_of_history() {
-    for name in [
-        "ExcludeClipboardContentFromMonitorProcessing",
-        "CanIncludeInClipboardHistory",
-        "CanUploadToCloudClipboard",
-    ] {
+    for name in HISTORY_MARKERS {
         let format = registered(name);
         if format != 0 {
             put(format, &0u32.to_le_bytes());

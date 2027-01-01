@@ -252,13 +252,17 @@ fn windows_paste_works_twice_from_an_empty_clipboard() {
     let mut mcp = start_mcp(&sb);
     act(&mut mcp, &format!(r#"{{"click":{{"target":{CENTER}}}}}"#));
 
-    let text = "0123456789".repeat(40);
+    let text = "0123456789".repeat(20);
     for round in 1..=2 {
         let started = Instant::now();
         let pasted = act(&mut mcp, &format!(r#"{{"text":"{text}"}}"#));
         let elapsed = started.elapsed();
         assert_eq!(status(&pasted), Some("executed"));
-        assert!(elapsed < Duration::from_secs(4), "{round}: {elapsed:?}");
+        // Typing this much takes three seconds.
+        assert!(
+            elapsed < Duration::from_millis(2500),
+            "{round}: {elapsed:?}"
+        );
         rx.wait("pasted text", 10, |r| {
             r.read("text.txt") == text.repeat(round)
         });
@@ -268,7 +272,7 @@ fn windows_paste_works_twice_from_an_empty_clipboard() {
 #[test]
 fn windows_slow_window_gets_the_text_once_and_never_the_old_clipboard() {
     let sb = TempSandbox::new("windows_slow_paste");
-    let rx = Receiver::start(&sb, &[("DD_STALL_MS", "4000")]);
+    let rx = Receiver::start(&sb, &[("DD_STALL_MS", "3000")]);
     powershell("Set-Clipboard -Value 'old secret'");
     let mut mcp = start_mcp(&sb);
     act(&mut mcp, &format!(r#"{{"click":{{"target":{CENTER}}}}}"#));

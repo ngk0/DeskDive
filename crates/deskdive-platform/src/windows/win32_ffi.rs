@@ -76,6 +76,7 @@ pub const WH_MOUSE_LL: i32 = 14;
 pub const CF_DIB: u32 = 8;
 pub const CF_UNICODETEXT: u32 = 13;
 pub const CF_HDROP: u32 = 15;
+pub const CF_LOCALE: u32 = 16;
 pub const GMEM_MOVEABLE: u32 = 0x0002;
 pub const GWLP_WNDPROC: i32 = -4;
 pub const HWND_MESSAGE: isize = -3;
@@ -241,7 +242,7 @@ unsafe extern "system" {
     pub fn OpenClipboard(hWndNewOwner: isize) -> i32;
     pub fn CloseClipboard() -> i32;
     pub fn EmptyClipboard() -> i32;
-    pub fn CountClipboardFormats() -> i32;
+    pub fn EnumClipboardFormats(format: u32) -> u32;
     pub fn IsClipboardFormatAvailable(format: u32) -> i32;
     pub fn GetClipboardData(uFormat: u32) -> isize;
     pub fn SetClipboardData(uFormat: u32, hMem: isize) -> isize;
