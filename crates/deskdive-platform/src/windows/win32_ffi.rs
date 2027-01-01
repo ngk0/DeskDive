@@ -227,8 +227,9 @@ unsafe extern "system" {
     pub fn SendInput(cInputs: u32, pInputs: *const INPUT, cbSize: i32) -> u32;
     pub fn GetAsyncKeyState(vKey: i32) -> i16;
     pub fn GetKeyboardLayout(idThread: u32) -> isize;
-    pub fn MapVirtualKeyW(uCode: u32, uMapType: u32) -> u32;
+    pub fn MapVirtualKeyExW(uCode: u32, uMapType: u32, dwhkl: isize) -> u32;
     pub fn VkKeyScanExW(ch: u16, dwhkl: isize) -> i16;
+    pub fn VkKeyScanW(ch: u16) -> i16;
     pub fn GetCursorPos(lpPoint: *mut POINT) -> i32;
     pub fn GetForegroundWindow() -> isize;
     pub fn GetWindowTextW(hWnd: isize, lpString: *mut u16, nMaxCount: i32) -> i32;

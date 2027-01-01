@@ -164,8 +164,15 @@ impl Win32Input {
                     } else {
                         [0, 0]
                     };
+                    // A button whose release was refused stays tracked for the next release.
+                    if let Ok(mut held) = self.held_buttons.lock() {
+                        held.insert(*button);
+                    }
                     let pressed = send_mouse_flags_at(down, pressed_at);
                     let released = send_mouse_flags_at(up, released_at);
+                    if released && let Ok(mut held) = self.held_buttons.lock() {
+                        held.remove(button);
+                    }
                     if !pressed || !released {
                         return InputOutcome::Uncertain {
                             reason: "Win32 SendInput did not accept the click".to_string(),
@@ -238,17 +245,22 @@ impl Win32Input {
                     }
                 }
                 let pressed = vks.iter().take_while(|&&vk| send_vk(vk, false)).count();
+                let mut released = true;
                 for &vk in vks[..pressed].iter().rev() {
-                    send_vk(vk, true);
+                    released &= send_vk(vk, true);
                 }
-                if let Ok(mut held) = self.held_vks.lock() {
+                // A key whose release was refused stays tracked, so the next release retries it.
+                if released && let Ok(mut held) = self.held_vks.lock() {
                     for &vk in &vks {
                         held.remove(&vk);
                     }
                 }
-                if pressed < vks.len() {
-                    return InputOutcome::Rejected {
-                        reason: "Win32 SendInput did not accept the key press".to_string(),
+                if pressed < vks.len() || !released {
+                    let reason = "Win32 SendInput did not accept the whole key press".to_string();
+                    return if pressed == 0 {
+                        InputOutcome::Rejected { reason }
+                    } else {
+                        InputOutcome::Uncertain { reason }
                     };
                 }
                 InputOutcome::Applied {
@@ -780,7 +792,13 @@ fn send_mouse_wheel(flags: u32, amount: i32) {
 /// Sends a key with its scan code. Arrow and navigation keys share scan codes with the numeric
 /// keypad, so without `KEYEVENTF_EXTENDEDKEY` browsers report `Numpad2` instead of `ArrowDown`.
 fn send_vk(vk: u16, key_up: bool) -> bool {
-    let code = unsafe { win32_ffi::MapVirtualKeyW(u32::from(vk), win32_ffi::MAPVK_VK_TO_VSC_EX) };
+    let code = unsafe {
+        win32_ffi::MapVirtualKeyExW(
+            u32::from(vk),
+            win32_ffi::MAPVK_VK_TO_VSC_EX,
+            focused_layout(),
+        )
+    };
     let mut flags = if key_up {
         win32_ffi::KEYEVENTF_KEYUP
     } else {
@@ -790,6 +808,17 @@ fn send_vk(vk: u16, key_up: bool) -> bool {
         flags |= win32_ffi::KEYEVENTF_EXTENDEDKEY;
     }
     send_input(keybd_input(vk, (code & 0xFF) as u16, flags))
+}
+
+/// Keyboard layout of the focused window (`0` when it has none, for example a console).
+fn focused_layout() -> isize {
+    unsafe {
+        let thread = win32_ffi::GetWindowThreadProcessId(
+            win32_ffi::GetForegroundWindow(),
+            std::ptr::null_mut(),
+        );
+        win32_ffi::GetKeyboardLayout(thread)
+    }
 }
 
 fn is_navigation_key(vk: u16) -> bool {
@@ -860,12 +889,9 @@ fn key_name_to_vks(key: &str) -> Option<Vec<u16>> {
     if units.next().is_some() || unit < 0x20 {
         return None;
     }
-    let scan = unsafe {
-        let thread = win32_ffi::GetWindowThreadProcessId(
-            win32_ffi::GetForegroundWindow(),
-            std::ptr::null_mut(),
-        );
-        win32_ffi::VkKeyScanExW(unit, win32_ffi::GetKeyboardLayout(thread))
+    let scan = match focused_layout() {
+        0 => unsafe { win32_ffi::VkKeyScanW(unit) },
+        layout => unsafe { win32_ffi::VkKeyScanExW(unit, layout) },
     };
     let [vk, shift_state] = scan.to_le_bytes();
     // -1 means the layout has no such key. States above 7 need keys we do not send.
@@ -880,6 +906,8 @@ fn key_name_to_vks(key: &str) -> Option<Vec<u16>> {
     .into_iter()
     .filter(|(bit, _)| shift_state & bit != 0)
     .map(|(_, modifier)| modifier)
+    // Releasing a modifier that is already held would end that hold early.
+    .filter(|&modifier| !any_vk_down(&[modifier]))
     .collect();
     vks.push(u16::from(vk));
     Some(vks)

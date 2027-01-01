@@ -1523,6 +1523,11 @@ async fn settle_owner_commands(
     for cmd in cmds {
         match cmd {
             OwnerCommand::DispatchInput { effect_id, cmd } => {
+                // After a failed or interrupted step only releases may still run: an Enter that
+                // follows half-typed text would submit it.
+                if !ok && !cmd.action.is_safety_release() {
+                    continue;
+                }
                 effect_id_opt = Some(effect_id);
                 if cmd.action.is_safety_release() {
                     holds.clear();

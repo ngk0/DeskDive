@@ -11,6 +11,7 @@ use common::{JsonVal, McpClient, TempSandbox, mcp_result_json};
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -49,13 +50,18 @@ $form.Add_Shown({ $form.Activate(); $box.Focus(); [IO.File]::WriteAllText("$env:
 [Windows.Forms.Application]::Run($form)
 "#;
 
+/// Both tests own the whole desktop, so they must not run at the same time.
+static DESKTOP: Mutex<()> = Mutex::new(());
+
 struct Receiver {
+    _desktop: MutexGuard<'static, ()>,
     child: Child,
     dir: PathBuf,
 }
 
 impl Receiver {
     fn start(sb: &TempSandbox, takeover_at: usize) -> Self {
+        let desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
         let script = sb.write("receiver.ps1", RECEIVER);
         let dir = script.parent().expect("sandbox dir").to_path_buf();
         let child = Command::new("powershell")
@@ -66,7 +72,11 @@ impl Receiver {
             .stdin(Stdio::null())
             .spawn()
             .expect("start receiver window");
-        let rx = Self { child, dir };
+        let rx = Self {
+            _desktop: desktop,
+            child,
+            dir,
+        };
         rx.wait("receiver window", 60, |r| r.read("ready.txt") == "ready");
         rx
     }
