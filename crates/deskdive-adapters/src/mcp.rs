@@ -506,7 +506,7 @@ fn build_six_tools() -> Vec<Tool> {
     let action = json!({
         "type":"object","minProperties":1,"maxProperties":1,
         "properties":{
-            "text":{"type":"string","description":"On Windows, text over 16 characters is pasted in one step and the clipboard is restored. Where pasting is not possible it is typed at about 60 characters per second."},
+            "text":{"type":"string","description":"On Windows, text over 16 characters is pasted in one step; text, images and files on the clipboard are put back, but application-only formats such as Excel cells are not. Where pasting is not possible it is typed at about 60 characters per second."},
             "key":{"type":"object","required":["chord"],"properties":{"chord":{"type":"array","items":text,"minItems":1}}},
             "click":{"type":"object","required":["target"],"properties":{"target":target,"button":{"type":"string","enum":["left","right","middle"]},"count":{"type":"integer","minimum":1,"maximum":255}}},
             "move":{"type":"object","required":["target"],"properties":{"target":target}},

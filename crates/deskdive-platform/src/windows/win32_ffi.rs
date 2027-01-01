@@ -80,6 +80,8 @@ pub const GMEM_MOVEABLE: u32 = 0x0002;
 pub const GWLP_WNDPROC: i32 = -4;
 pub const HWND_MESSAGE: isize = -3;
 pub const PM_REMOVE: u32 = 1;
+pub const SMTO_ABORTIFHUNG: u32 = 0x0002;
+pub const WM_NULL: u32 = 0;
 pub const WM_RENDERFORMAT: u32 = 0x0305;
 
 pub const WM_QUIT: u32 = 0x0012;
@@ -244,6 +246,17 @@ unsafe extern "system" {
     pub fn GetClipboardData(uFormat: u32) -> isize;
     pub fn SetClipboardData(uFormat: u32, hMem: isize) -> isize;
     pub fn GetClipboardOwner() -> isize;
+    pub fn GetOpenClipboardWindow() -> isize;
+    pub fn IsHungAppWindow(hwnd: isize) -> i32;
+    pub fn SendMessageTimeoutW(
+        hWnd: isize,
+        Msg: u32,
+        wParam: usize,
+        lParam: isize,
+        fuFlags: u32,
+        uTimeout: u32,
+        lpdwResult: *mut usize,
+    ) -> isize;
     pub fn RegisterClipboardFormatW(lpszFormat: *const u16) -> u32;
     pub fn CreateWindowExW(
         dwExStyle: u32,

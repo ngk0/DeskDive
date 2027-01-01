@@ -351,19 +351,34 @@ impl Win32Input {
         let mut outcome = InputOutcome::Applied {
             partial_count: None,
         };
-        let pasted = clipboard::paste(value, || {
-            if self.interrupt_gen.load(Ordering::Acquire) != interrupt_gen {
-                outcome = InputOutcome::Rejected {
-                    reason: "paste interrupted by takeover or stop".to_string(),
+        let interrupted = || self.interrupt_gen.load(Ordering::Acquire) != interrupt_gen;
+        let (pasted, restored) = clipboard::paste(
+            value,
+            || {
+                outcome = if interrupted() {
+                    InputOutcome::Rejected {
+                        reason: "paste interrupted by takeover or stop".to_string(),
+                    }
+                } else {
+                    self.press_vks(&[win32_ffi::VK_CONTROL, u16::from(b'V')])
                 };
-                return false;
-            }
-            outcome = self.press_vks(&[win32_ffi::VK_CONTROL, u16::from(b'V')]);
-            matches!(outcome, InputOutcome::Applied { .. })
-        });
+                !matches!(outcome, InputOutcome::Rejected { .. })
+            },
+            interrupted,
+        );
+        if !matches!(outcome, InputOutcome::Applied { .. }) {
+            return outcome;
+        }
         match pasted {
-            PasteOutcome::Pasted => outcome,
-            PasteOutcome::NotSent if !matches!(outcome, InputOutcome::Applied { .. }) => outcome,
+            PasteOutcome::Pasted if restored => outcome,
+            PasteOutcome::Pasted => InputOutcome::Uncertain {
+                reason: "text pasted, but the previous clipboard contents were not restored"
+                    .to_string(),
+            },
+            PasteOutcome::Unknown => InputOutcome::Uncertain {
+                reason: "paste sent, but the window did not confirm it read the text; observe before retrying"
+                    .to_string(),
+            },
             PasteOutcome::NotSent | PasteOutcome::NotTaken | PasteOutcome::Unavailable => {
                 self.type_text(value, interrupt_gen)
             }

@@ -16,18 +16,22 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// `$env:DD_NO_PASTE`: ignore Ctrl+V, as terminals and locked-down fields do.
+/// `$env:DD_STALL_MS`: freeze once for this long when Ctrl is pressed.
 /// `$env:DD_TAKEOVER_AT`: press F13 as another program once the box holds this many characters.
 const RECEIVER: &str = r#"
 Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition @'
 using System; using System.IO; using System.Runtime.InteropServices; using System.Windows.Forms;
 public class Box : TextBox {
   [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
-  public string Dir; public int TakeoverAt;
+  public string Dir; public int TakeoverAt, StallMs;
   void Log(string line) { File.AppendAllText(Path.Combine(Dir, "events.txt"), line + "\n"); }
   protected override void WndProc(ref Message m) {
     long l = m.LParam.ToInt64();
     if (m.Msg == 0x100 || m.Msg == 0x104)
       Log("key vk=" + (m.WParam.ToInt64() & 0xFF) + " scan=" + ((l >> 16) & 0xFF) + " ext=" + ((l >> 24) & 1));
+    if (StallMs > 0 && m.Msg == 0x100 && m.WParam.ToInt64() == 0x11) {
+      int ms = StallMs; StallMs = 0; System.Threading.Thread.Sleep(ms);
+    }
     if (m.Msg == 0x201) Log("click");
     if (m.Msg == 0x203) Log("doubleclick");
     base.WndProc(ref m);
@@ -46,6 +50,7 @@ $form = New-Object Windows.Forms.Form
 $form.TopMost = $true; $form.FormBorderStyle = 'None'; $form.WindowState = 'Maximized'
 $box = New-Object Box
 $box.Dir = $env:DD_DIR; $box.TakeoverAt = [int]$env:DD_TAKEOVER_AT
+$box.StallMs = [int]$env:DD_STALL_MS
 $box.ShortcutsEnabled = -not $env:DD_NO_PASTE
 $box.MaxLength = 0; $box.Multiline = $true; $box.Dock = 'Fill'
 $form.Controls.Add($box)
@@ -53,7 +58,7 @@ $form.Add_Shown({ $form.Activate(); $box.Focus(); [IO.File]::WriteAllText("$env:
 [Windows.Forms.Application]::Run($form)
 "#;
 
-/// Both tests own the whole desktop, so they must not run at the same time.
+/// Every test owns the whole desktop, so they must not run at the same time.
 static DESKTOP: Mutex<()> = Mutex::new(());
 
 struct Receiver {
@@ -63,7 +68,7 @@ struct Receiver {
 }
 
 impl Receiver {
-    fn start(sb: &TempSandbox, takeover_at: usize, no_paste: bool) -> Self {
+    fn start(sb: &TempSandbox, env: &[(&str, &str)]) -> Self {
         let desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
         let script = sb.write("receiver.ps1", RECEIVER);
         let dir = script.parent().expect("sandbox dir").to_path_buf();
@@ -71,8 +76,7 @@ impl Receiver {
             .args(["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&script)
             .env("DD_DIR", &dir)
-            .env("DD_TAKEOVER_AT", takeover_at.to_string())
-            .env("DD_NO_PASTE", if no_paste { "1" } else { "" })
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .spawn()
             .expect("start receiver window");
@@ -134,7 +138,7 @@ const CENTER: &str = r#"{"point":{"x":0.5,"y":0.5}}"#;
 #[test]
 fn windows_receives_exact_text_keys_and_double_clicks() {
     let sb = TempSandbox::new("windows_input");
-    let rx = Receiver::start(&sb, 0, false);
+    let rx = Receiver::start(&sb, &[]);
     let mut mcp = start_mcp(&sb);
     let click = act(
         &mut mcp,
@@ -173,7 +177,7 @@ fn windows_receives_exact_text_keys_and_double_clicks() {
 #[test]
 fn windows_typing_stops_on_takeover_and_reports_partial_text() {
     let sb = TempSandbox::new("windows_takeover");
-    let rx = Receiver::start(&sb, 5, false);
+    let rx = Receiver::start(&sb, &[("DD_TAKEOVER_AT", "5")]);
     let mut mcp = start_mcp(&sb);
     act(&mut mcp, &format!(r#"{{"click":{{"target":{CENTER}}}}}"#));
 
@@ -204,7 +208,7 @@ fn powershell(script: &str) -> String {
 #[test]
 fn windows_long_text_is_pasted_fast_and_the_clipboard_is_restored() {
     let sb = TempSandbox::new("windows_paste");
-    let rx = Receiver::start(&sb, 0, false);
+    let rx = Receiver::start(&sb, &[]);
     powershell("Set-Clipboard -Value 'keep me'");
     let mut mcp = start_mcp(&sb);
     act(&mut mcp, &format!(r#"{{"click":{{"target":{CENTER}}}}}"#));
@@ -223,12 +227,83 @@ fn windows_long_text_is_pasted_fast_and_the_clipboard_is_restored() {
 #[test]
 fn windows_long_text_is_typed_when_the_window_refuses_paste() {
     let sb = TempSandbox::new("windows_no_paste");
-    let rx = Receiver::start(&sb, 0, true);
+    let rx = Receiver::start(&sb, &[("DD_NO_PASTE", "1")]);
     let mut mcp = start_mcp(&sb);
     act(&mut mcp, &format!(r#"{{"click":{{"target":{CENTER}}}}}"#));
 
+    powershell("Set-Clipboard -Value 'keep me'");
     let text = "typed because paste is off here";
+    let started = Instant::now();
     let typed = act(&mut mcp, &format!(r#"{{"text":"{text}"}}"#));
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "paste was not tried first"
+    );
     assert_eq!(status(&typed), Some("executed"));
     rx.wait("typed text", 10, |r| r.read("text.txt") == text);
+    assert_eq!(powershell("Get-Clipboard -Raw"), "keep me");
+}
+
+#[test]
+fn windows_paste_works_twice_from_an_empty_clipboard() {
+    let sb = TempSandbox::new("windows_empty_clipboard");
+    let rx = Receiver::start(&sb, &[]);
+    powershell("Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.Clipboard]::Clear()");
+    let mut mcp = start_mcp(&sb);
+    act(&mut mcp, &format!(r#"{{"click":{{"target":{CENTER}}}}}"#));
+
+    let text = "0123456789".repeat(40);
+    for round in 1..=2 {
+        let started = Instant::now();
+        let pasted = act(&mut mcp, &format!(r#"{{"text":"{text}"}}"#));
+        let elapsed = started.elapsed();
+        assert_eq!(status(&pasted), Some("executed"));
+        assert!(elapsed < Duration::from_secs(4), "{round}: {elapsed:?}");
+        rx.wait("pasted text", 10, |r| {
+            r.read("text.txt") == text.repeat(round)
+        });
+    }
+}
+
+#[test]
+fn windows_slow_window_gets_the_text_once_and_never_the_old_clipboard() {
+    let sb = TempSandbox::new("windows_slow_paste");
+    let rx = Receiver::start(&sb, &[("DD_STALL_MS", "4000")]);
+    powershell("Set-Clipboard -Value 'old secret'");
+    let mut mcp = start_mcp(&sb);
+    act(&mut mcp, &format!(r#"{{"click":{{"target":{CENTER}}}}}"#));
+
+    let text = "this text arrives exactly once";
+    let pasted = act(&mut mcp, &format!(r#"{{"text":"{text}"}}"#));
+    assert_eq!(status(&pasted), Some("executed"));
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(rx.read("text.txt"), text);
+    assert_eq!(powershell("Get-Clipboard -Raw"), "old secret");
+}
+
+#[test]
+fn windows_paste_read_only_by_another_program_is_not_reported_as_done() {
+    let sb = TempSandbox::new("windows_other_reader");
+    let rx = Receiver::start(&sb, &[("DD_NO_PASTE", "1")]);
+    powershell("Set-Clipboard -Value 'keep me'");
+    let mut mcp = start_mcp(&sb);
+    act(&mut mcp, &format!(r#"{{"click":{{"target":{CENTER}}}}}"#));
+
+    let watcher = sb.write(
+        "watcher.ps1",
+        "while ($true) { try { $null = Get-Clipboard -Raw } catch {}; Start-Sleep -Milliseconds 100 }",
+    );
+    let mut watcher = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&watcher)
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("start clipboard watcher");
+    thread::sleep(Duration::from_secs(4));
+    let result = act(&mut mcp, r#"{"text":"only the watcher reads this"}"#);
+    let _ = watcher.kill();
+    let _ = watcher.wait();
+    assert_eq!(status(&result), Some("applied_unverified"));
+    assert_eq!(rx.read("text.txt"), "");
+    assert_eq!(powershell("Get-Clipboard -Raw"), "keep me");
 }
