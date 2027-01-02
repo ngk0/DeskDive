@@ -649,3 +649,85 @@ fn text_and_shifted_symbol_wire_parsing() {
     assert_eq!(chord.len(), 1);
     assert_eq!(chord[0].as_str(), Some("*"));
 }
+
+/// After a step fails, later steps must not run, but a release still must: a key or button
+/// pressed earlier would otherwise stay down.
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_step_skips_later_steps_but_still_releases() {
+    let server = FakeHttpServer::start(|_idx, req| {
+        let body = req.json_body();
+        let is_tool_followup = body
+            .get("messages")
+            .and_then(JsonVal::as_array)
+            .is_some_and(|ms| {
+                ms.iter()
+                    .any(|m| m.get("role").and_then(JsonVal::as_str) == Some("tool"))
+            });
+        if is_tool_followup {
+            return FakeResponse::sse(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            );
+        }
+        let args = r#"{"update":{"block":{"steps":[{"kind":"text","text":"half"},{"kind":"key","chord":["Enter"]},{"kind":"release_all"}],"timing":[{"offset_ms":0,"expiry_ms":1000},{"offset_ms":10,"expiry_ms":2000},{"offset_ms":20,"expiry_ms":3000}]}}}"#
+            .replace('"', "\\\"");
+        FakeResponse::sse(format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"b1\",\"type\":\"function\",\"function\":{{\"name\":\"desktop_act\",\"arguments\":\"{args}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+        ))
+    });
+
+    let sb = TempSandbox::new("release_after_failure");
+    let cfg = write_brain_only_config(&sb, "deskdive.toml", &server.base_url());
+    let mut cmd = sb.command();
+    cmd.arg("--config")
+        .arg(&cfg)
+        .arg("--json")
+        .arg("run")
+        .arg("--max-turns")
+        .arg("2")
+        .arg("--task")
+        .arg("Fail the first step");
+    let out = run_cmd(cmd);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep = JsonVal::parse(&String::from_utf8_lossy(&out.stdout)).expect("valid JSON");
+    let effects = rep
+        .get("effects")
+        .and_then(JsonVal::as_array)
+        .expect("effects");
+    assert_eq!(
+        effects.len(),
+        2,
+        "expected the failed text and the release, without Enter: {effects:?}"
+    );
+    assert!(
+        effects[0]
+            .get("disposition")
+            .and_then(|d| d.get("rejected"))
+            .is_some(),
+        "the first step must fail without a display: {effects:?}"
+    );
+    assert!(
+        effects[1].get("action").and_then(JsonVal::as_str) == Some("release_all"),
+        "the release must still run: {effects:?}"
+    );
+
+    let reqs = server.requests();
+    let body = reqs[1].json_body();
+    let tool_text = body
+        .get("messages")
+        .and_then(JsonVal::as_array)
+        .and_then(|ms| {
+            ms.iter()
+                .find(|m| m.get("role").and_then(JsonVal::as_str) == Some("tool"))
+        })
+        .and_then(|m| m.get("content"))
+        .and_then(JsonVal::as_str)
+        .expect("tool result")
+        .to_string();
+    let tool = JsonVal::parse(&tool_text).expect("tool result JSON");
+    assert_eq!(tool.get("ok").and_then(JsonVal::as_bool), Some(false));
+}

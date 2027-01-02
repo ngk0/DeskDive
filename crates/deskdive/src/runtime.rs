@@ -1521,13 +1521,13 @@ async fn settle_owner_commands(
     let mut disposition = EffectDisposition::Applied;
 
     for cmd in cmds {
+        // After a failed or interrupted step only releases may still run: an Enter that
+        // follows half-typed text would submit it.
+        if !ok && !cmd.runs_after_failed_step() {
+            continue;
+        }
         match cmd {
             OwnerCommand::DispatchInput { effect_id, cmd } => {
-                // After a failed or interrupted step only releases may still run: an Enter that
-                // follows half-typed text would submit it.
-                if !ok && !cmd.action.is_safety_release() {
-                    continue;
-                }
                 effect_id_opt = Some(effect_id);
                 if cmd.action.is_safety_release() {
                     holds.clear();
@@ -1573,6 +1573,7 @@ async fn settle_owner_commands(
                 {
                     pending_hold = Some((effect_id, ms));
                 }
+                let was_failed = !ok;
                 let eff_disp = match &outcome {
                     InputOutcome::Applied { .. } => EffectDisposition::Applied,
                     InputOutcome::Partial {
@@ -1602,7 +1603,10 @@ async fn settle_owner_commands(
                         }
                     }
                 };
-                disposition = eff_disp.clone();
+                // A release after a failed step must not hide the failure.
+                if !was_failed {
+                    disposition = eff_disp.clone();
+                }
                 emit_effect(&EffectEvent {
                     proposal_source: source,
                     effect_id,
@@ -1619,9 +1623,6 @@ async fn settle_owner_commands(
                     sequence: None,
                     semantic: None,
                 });
-                if !matches!(outcome, InputOutcome::Applied { .. }) {
-                    break;
-                }
             }
             OwnerCommand::DispatchSemantic { effect_id, action } => {
                 effect_id_opt = Some(effect_id);
@@ -1709,9 +1710,6 @@ async fn settle_owner_commands(
                     sequence: None,
                     semantic: Some(action),
                 });
-                if !matches!(outcome, InputOutcome::Applied { .. }) {
-                    break;
-                }
             }
             OwnerCommand::PreviewAction { effect_id, action } => {
                 effect_id_opt = Some(effect_id);
@@ -1772,7 +1770,7 @@ async fn settle_owner_commands(
                         }
                     };
                     let mut takeover_latency_ms = None;
-                    let (outcome, stop_batch) = if let Some(ev) = hit_takeover {
+                    let (outcome, taken_over) = if let Some(ev) = hit_takeover {
                         let t_start = Instant::now();
                         holds.clear();
                         pending_hold = None;
@@ -1801,8 +1799,7 @@ async fn settle_owner_commands(
                         (None, true)
                     } else {
                         let out = overlay_receipt_to_outcome(shapes_empty, &receipt);
-                        let stop = !matches!(out, InputOutcome::Applied { .. });
-                        (Some(out), stop)
+                        (Some(out), false)
                     };
                     if let Some(outcome) = outcome {
                         let settled_cmds = owner.handle(OwnerEvent::InputSettled {
@@ -1857,7 +1854,7 @@ async fn settle_owner_commands(
                         sequence: None,
                         semantic: None,
                     });
-                    if stop_batch {
+                    if taken_over {
                         break;
                     }
                 } else {
@@ -1902,7 +1899,6 @@ async fn settle_owner_commands(
                         sequence: None,
                         semantic: None,
                     });
-                    break;
                 };
             }
             OwnerCommand::RequestCapture(cap_req) => {

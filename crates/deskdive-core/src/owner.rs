@@ -265,6 +265,20 @@ pub enum OwnerCommand {
     SessionClosed,
 }
 
+impl OwnerCommand {
+    /// Whether this command may still run after an earlier step of the same batch failed.
+    /// Releases must, so no key or button stays down; anything that acts or draws must not.
+    pub fn runs_after_failed_step(&self) -> bool {
+        match self {
+            Self::DispatchInput { cmd, .. } => cmd.action.is_safety_release(),
+            Self::DispatchSemantic { .. }
+            | Self::PreviewAction { .. }
+            | Self::RenderOverlay { .. } => false,
+            _ => true,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct InFlightEffect {
     post_action: PostActionMode,
